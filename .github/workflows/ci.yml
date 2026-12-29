@@ -1,0 +1,158 @@
+# OldGen Engine CI (public draft).
+#
+# Jobs:
+#   hygiene             - mechanical pre-publish gate over the whole tree
+#   cpu-build           - AVX2 CPU build of the engine (no AVX-512; see note)
+#   ddr3-ivybridge-smoke- pre-AVX2 (SSE4.2/AVX1) DDR3 selftest under qemu
+#                         (qemu-x86_64 -cpu IvyBridge) - must exit 0 (no SIGILL)
+#   cuda-build          - CUDA multi-arch build (61;70;75;80;86;89) + 0-spill gate
+#
+# The build jobs self-skip when the engine sources are not present yet
+# (the docs/scripts land first); they go live once the engine tree is
+# pushed to this repository.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: public hygiene gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Self-test (poisoned fixture must trip, clean fixture must pass)
+        run: python3 scripts/verify-public-hygiene.py --self-test
+      - name: Scan the whole tree (exit 0 = publishable)
+        run: python3 scripts/verify-public-hygiene.py
+
+  cpu-build:
+    name: cpu build (avx2, no-avx512)
+    runs-on: ubuntu-latest
+    if: ${{ hashFiles('CMakeLists.txt') != '' }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build git python3
+      - name: Configure (AVX2 baseline, AVX-512 off)
+        run: |
+          cmake -S . -B build-cpu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -mno-avx512f" \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -mno-avx512f" \
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON \
+            -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DGGML_CUDA=OFF -DLLAMA_CURL=OFF -DBUILD_SHARED_LIBS=OFF
+      - name: Build (llama-bench, llama-perplexity, llama-server)
+        run: |
+          cmake --build build-cpu --parallel $(nproc) \
+            --target llama-bench llama-perplexity llama-server
+      - name: AVX-512 (zmm) spill guard on CPU MoE objects
+        run: |
+          zmm=$(objdump -d build-cpu/ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/*.o \
+                | grep -Ec 'zmm[0-9]+' || true)
+          echo "CPU_OBJECT_ZMM_COUNT=$zmm"
+          [ "$zmm" = "0" ] || { echo "FAIL: zmm registers in AVX2 build objects"; exit 1; }
+
+  ddr3-ivybridge-smoke:
+    name: ddr3 selftest under qemu (IvyBridge, 0-SIGILL)
+    runs-on: ubuntu-latest
+    if: ${{ hashFiles('CMakeLists.txt') != '' }}
+    needs: cpu-build
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install toolchain + qemu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gcc cmake ninja-build qemu-user
+      - name: Configure (AVX2 baseline, AVX-512 off)
+        run: |
+          cmake -S . -B build-ddr3 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON \
+            -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DGGML_CUDA=OFF -DLLAMA_CURL=OFF -DBUILD_SHARED_LIBS=OFF
+      - name: Build the pre-AVX2 DDR3 objects
+        run: |
+          cmake --build build-ddr3 --parallel $(nproc) \
+            --target ggml-cpu-ddr3 ggml-cpu-ddr3-avx2
+      - name: Build the DDR3 selftest against the pre-AVX2 objects
+        run: |
+          cc -O2 -msse4.2 -mavx -Iggml/include pocs/c1_ddr3_selftest.c \
+             build-ddr3/ggml/src/ggml-cpu/CMakeFiles/ggml-cpu-ddr3.dir/*.o \
+             build-ddr3/ggml/src/ggml-cpu/CMakeFiles/ggml-cpu-ddr3-avx2.dir/*.o \
+             -lpthread -o c1_ddr3_selftest
+      - name: Native run (AVX2+FMA dispatch path)
+        run: ./c1_ddr3_selftest | tee selftest-native.log
+      - name: qemu-x86_64 -cpu IvyBridge run (SSE4.2/AVX1 path, must not SIGILL)
+        run: |
+          qemu-x86_64 -cpu IvyBridge ./c1_ddr3_selftest | tee selftest-ivy.log
+      - name: Assert PASS on both paths
+        run: |
+          grep -q "DDR3_SELFTEST PASS" selftest-native.log
+          grep -q "DDR3_SELFTEST PASS" selftest-ivy.log
+
+  cuda-build:
+    name: cuda build (61;70;75;80;86;89) + spill gate
+    runs-on: ubuntu-latest
+    if: ${{ hashFiles('CMakeLists.txt') != '' }}
+    container:
+      image: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install build deps in container
+        run: |
+          apt-get update
+          apt-get install -y git cmake ninja-build python3 binutils
+      - name: Configure (multi-arch, ptxas verbose for the spill gate)
+        run: |
+          cmake -S . -B build-cuda -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_FLAGS="-Xptxas=-v" \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="61;70;75;80;86;89" \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DLLAMA_CURL=OFF -DBUILD_SHARED_LIBS=OFF
+      - name: Build CUDA backends
+        run: |
+          cmake --build build-cuda --parallel $(nproc) --target llama-server \
+            2>&1 | tee build-cuda/ptxas.log
+      - name: ptxas 0-byte spill gate (Hardware Proof Card rule)
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          bad = []
+          rx = re.compile(r"(\d+)\s+bytes\s+spill\s+(?:stores|loads)|spill_(?:stores|loads)\s*:\s*(\d+)")
+
+          def spills(text):
+              return [int(m.group(1) or m.group(2)) for m in rx.finditer(text)]
+
+          # self-test: both ptxas spill line shapes must report a count
+          for fixture, want in (("16 bytes spill stores, 0 bytes spill loads", 16),
+                                ("spill_stores: 4", 4)):
+              got = max(spills(fixture) or [0])
+              if got != want:
+                  print("CUDA_PROOF_CARD: FAIL ptxas regex self-test: %r -> %d, want %d"
+                        % (fixture, got, want))
+                  sys.exit(1)
+
+          with open("build-cuda/ptxas.log", errors="replace") as f:
+              for ln in f:
+                  if any(n > 0 for n in spills(ln)):
+                      bad.append(ln.strip())
+          if bad:
+              print("CUDA_PROOF_CARD: FAIL nonzero ptxas spills:")
+              for b in bad[:20]:
+                  print("  " + b)
+              sys.exit(1)
+          print("CUDA_PROOF_CARD: PASS spill_bytes=0")
+          PY

@@ -21,6 +21,8 @@ import { buildProxiedUrl, getAuthHeaders, withBase } from '#lib/utils/index.ts';
 configureMcp({
 	clientInfo: DEFAULT_MCP_CONFIG.clientInfo,
 	debug: import.meta.env.DEV && Boolean(import.meta.env.VITE_DEBUG),
+	// The user opt-in is the Enable MCP setting: call sites check it before probing.
+	allowNetworkProbe: true,
 	oauth: {
 		clientName: MCP_OAUTH_CLIENT_NAME,
 		returnUrl: () => new URL(withBase('/'), window.location.origin).href,

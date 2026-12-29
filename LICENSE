@@ -1,6 +1,7 @@
 MIT License
 
 Copyright (c) 2023-2026 The ggml authors
+Copyright (c) 2026 OldGen Engine Contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,3 +20,21 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+
+Third-party port notices
+
+Third-party code and specifications carried or ported by this project remain
+under their own licenses. Original MIT ports include:
+
+- Iwan Kawrakow (ikawrakow/ik_llama.cpp)
+- xero00000 and ESE contributors (xero00000/expert-streaming-engine)
+- spiritbuun (spiritbuun/buun-llama-cpp)
+- Alexey Fateev (alesha-pro/Tundra)
+- Niko1221 and Strata contributors (Niko1221/Strata)
+
+See THIRD_PARTY_PORTS.md for full MIT and Apache-2.0 (Morrowmake/fitq,
+ashhart/TensorFold) notices, CC BY 4.0 specification attribution, and the
+notice obligations that ship with each port. This MIT license applies only
+to original OldGen Engine additions.

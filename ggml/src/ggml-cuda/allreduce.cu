@@ -1,4 +1,7 @@
+#include "common-context.cuh"
+#include "common-math.cuh"
 #include "allreduce.cuh"
+#include "ese-host-allreduce.cuh"
 
 #if !defined(GGML_USE_MUSA)
 
@@ -787,6 +790,31 @@ bool ggml_cuda_ar_allreduce(
     const bool use_copy_engine =
         p->copy_threshold > 0 &&
         nbytes >= p->copy_threshold;
+
+    // OG-4.1: ESE v2.8.1 k_host_allreduce_mapped arrival-flag ring (<= 64 KiB).
+    // GGML_ESE_HOST_AR=1 routes the small decode all-reduce through the ported kernel so the
+    // in-engine A/B against the fork's own chunked host-mapped ring is one env var.
+    if (!use_copy_engine && !use_bf16 && nbytes <= (size_t) ESE_HOST_AR_MAX_BYTES &&
+            compute_flag[0] && compute_flag[1]) {
+        const char * ese_on = getenv("GGML_ESE_HOST_AR");
+        if (ese_on != nullptr && ese_on[0] == '1') {
+            static uint32_t ese_seq = 0;
+            const uint32_t seq = ++ese_seq;
+            const int dtype = kernel_type == GGML_TYPE_F32 ? ESE_AR_F32
+                            : (kernel_type == GGML_TYPE_F16 ? ESE_AR_F16 : ESE_AR_BF16);
+            int rc = 0;
+            for (int i = 0; i < n; ++i) {
+                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                ggml_cuda_set_device(p->devices[i]);
+                rc |= ese_host_allreduce(p->devices[i], i, n, tensors[i]->data, (int) ne, dtype, seq,
+                                         cuda_ctx->stream());
+            }
+            if (rc == 0) {
+                return true;
+            }
+            (void) cudaGetLastError();
+        }
+    }
 
     // BF16 inactive-shard zeroing: when use_bf16 is on, the combined kernel
     // (chunked kernel path) and the combined add kernel (copy_engine path)

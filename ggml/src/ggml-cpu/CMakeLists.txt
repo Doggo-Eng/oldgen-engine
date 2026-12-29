@@ -1,3 +1,23 @@
+# OG-DDR3: pre-AVX2 runtime CPUID dispatch.
+# AVX2+FMA intrinsics are isolated into their own OBJECT library compiled with
+# -mavx2 -mfma and entered only through c1-ddr3-dispatch.c's
+# __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") check.
+# Everything else (including the zero-CPU-compute DMA shovel) is SSE4.2/AVX1.
+find_package(Threads REQUIRED)
+add_library(ggml-cpu-ddr3 OBJECT
+    c1-ddr3-dispatch.c
+    c1-ddr3-baseline.c
+    c1-ddr3-stream.c)
+target_include_directories(ggml-cpu-ddr3 PRIVATE . ../../include)
+target_compile_options(ggml-cpu-ddr3 PRIVATE -msse4.2 -mavx -fno-lto)
+target_link_libraries(ggml-cpu-ddr3 PRIVATE Threads::Threads)
+set_target_properties(ggml-cpu-ddr3 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_library(ggml-cpu-ddr3-avx2 OBJECT c1-ddr3-avx2.c)
+target_include_directories(ggml-cpu-ddr3-avx2 PRIVATE . ../../include)
+target_compile_options(ggml-cpu-ddr3-avx2 PRIVATE -mavx2 -mfma -fno-lto)
+set_target_properties(ggml-cpu-ddr3-avx2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 function(ggml_add_cpu_backend_features cpu_name arch)
     # The feature detection code is compiled as a separate target so that
     # it can be built without the architecture flags
@@ -56,10 +76,21 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/vec.cpp
         ggml-cpu/ops.h
         ggml-cpu/ops.cpp
+        ggml-cpu/c1-moe.c
+        ggml-cpu/c1-fitq.c
+        ggml-cpu/c1-fitq.h
+        ggml-cpu/c1-fitq2-moe.cpp
+        ggml-cpu/c1-fitq2-moe.h
+        ggml-cpu/c1-moe.h
+        ggml-cpu/c1-large-pages.c
+        ggml-cpu/c1-large-pages.h
+        $<TARGET_OBJECTS:ggml-cpu-ddr3>
+        $<TARGET_OBJECTS:ggml-cpu-ddr3-avx2>
         )
 
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
     target_include_directories(${GGML_CPU_NAME} PRIVATE . ggml-cpu)
+    target_link_libraries(${GGML_CPU_NAME} PRIVATE ggml-fitq)
 
     if (APPLE AND GGML_ACCELERATE)
         find_library(ACCELERATE_FRAMEWORK Accelerate)
@@ -299,7 +330,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 # Do it manually.
                 list(APPEND ARCH_DEFINITIONS GGML_AVX512)
                 if (GGML_AVX512_VBMI)
-                    list(APPEND ARCH_DEFINITIONS __AVX512VBMI__)
+                    list(APPEND ARCH_DEFINITIONS __AVX512VBMI__ GGML_AVX512_VBMI)
                     if (CMAKE_C_COMPILER_ID STREQUAL "Clang")
                         list(APPEND ARCH_FLAGS -mavx512vbmi)
                     endif()
@@ -498,6 +529,9 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 ggml-cpu/spacemit/rvv_kernels.cpp
                 ggml-cpu/spacemit/rvv_kernels.h
             )
+            if (RISCV_BINUTILS_NEED_SPACEMIT_PREFIX)
+                target_compile_definitions(${GGML_CPU_NAME} PRIVATE RISCV_BINUTILS_NEED_SPACEMIT_PREFIX)
+            endif()
             if ("RISCV64_SPACEMIT_IME1" IN_LIST RISCV64_SPACEMIT_IME_SPEC)
                 list(APPEND GGML_CPU_SOURCES ggml-cpu/spacemit/ime1_kernels.cpp)
             endif()

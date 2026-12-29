@@ -4,10 +4,12 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
+#include "tundra-suffix-drafter.h"
 #include "sampling.h"
 
 #include <algorithm>
@@ -82,7 +84,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"tundra-suffix",  COMMON_SPECULATIVE_TYPE_TUNDRA_SUFFIX}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -1133,6 +1136,20 @@ protected:
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
+        // the hidden state the draft was trained on: the layer input (default) or the attention input
+        {
+            char tap[32] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0 &&
+                std::strcmp(tap, "layer_input") != 0) {
+                if (std::strcmp(tap, "attn_input") != 0) {
+                    throw std::runtime_error(std::string("DFlash: unknown target_feature_tap: ") + tap);
+                }
+                if (!llama_set_embeddings_layer_inp_attn(ctx_tgt, true)) {
+                    throw std::runtime_error("DFlash: the draft reads the attention input, which this target does not expose");
+                }
+            }
+        }
+
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
         {
             const char * env = getenv("LLAMA_DFLASH_DEV");
@@ -1457,9 +1474,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
         // anchor-first DSpark yields a full block_size draft tokens
         // the context state is read back from h_nextn at every injected row
+        // the markov context head returns its draft tokens in h_nextn, so its block logits are not sampled
         init({
             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
-            /* .backend_sampling = */ true,
+            /* .backend_sampling = */ !has_markov_context,
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
@@ -1531,7 +1549,7 @@ public:
             }
 
             // the graph draws the block at the target's temperature, the verifier then does rejection sampling with q
-            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f;
+            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f && std::isfinite(dp.temp);
             if (sampled[seq_id] && draw_seed[seq_id] != dp.seed) {
                 draw_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
@@ -1553,7 +1571,7 @@ public:
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !has_markov_context);
                 if (state) {
                     // reserved up front, so the views of the earlier tokens stay valid
                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
@@ -1620,6 +1638,17 @@ public:
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
                     dp.result_q->clear();
+                }
+                continue;
+            } else if (has_markov_context) {
+                // greedy drafts: the tokens the graph drew (argmax), read from h_nextn
+                const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                    result.push_back((llama_token) draws[(size_t) (beg + i) * n_embd_dec]);
+                }
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
                 }
                 continue;
             }
@@ -2005,8 +2034,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
 
-        n_embd = llama_model_n_embd_out(llama_get_model(ctx_dft));
-        GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
+        n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
+        GGML_ASSERT(n_embd == llama_model_n_embd_nextn(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
 
@@ -2530,6 +2559,60 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     }
 };
 
+struct common_speculative_impl_tundra_suffix : public common_speculative_impl {
+    std::vector<tundra_suffix_drafter> drafters;
+
+    common_speculative_impl_tundra_suffix(
+            const common_params_speculative & params,
+            uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_TUNDRA_SUFFIX, n_seq,
+                                  params.draft.n_max_explicit
+                                      ? (params.draft.n_max > 0 ? params.draft.n_max : 12)
+                                      : std::min<int>(params.draft.n_max > 0 ? params.draft.n_max : 12, params.has_dft() ? 8 : 12)) {
+        const int def_cap = params.has_dft() ? 8 : 12;
+        tundra_suffix_drafter_config cfg;
+        cfg.max_draft = params.draft.n_max_explicit
+            ? (params.draft.n_max > 0 ? params.draft.n_max : def_cap)
+            : std::min<int>(params.draft.n_max > 0 ? params.draft.n_max : def_cap, def_cap);
+        if (const char * e = std::getenv("GGML_TUNDRA_SILENCE_MIN")) {
+            cfg.silence_min_rate = std::clamp((float) std::atof(e), 0.0f, 0.95f);
+        }
+        drafters.reserve(n_seq);
+        for (uint32_t i = 0; i < n_seq; ++i) {
+            drafters.emplace_back(cfg);
+        }
+        SPC_TRC("%s", "adding speculative implementation 'tundra-suffix' (ported from Tundra/Strata MIT)\n");
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        GGML_ASSERT(seq_id < (llama_seq_id) n_seq);
+        drafters[seq_id].ingest_all(prompt);
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            *dp.result = drafters[seq_id].draft(*dp.prompt, dp.id_last);
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        GGML_ASSERT(seq_id < (llama_seq_id) drafters.size());
+        if (is_other) {
+            return;
+        }
+        drafters[seq_id].accept(n_accepted);
+    }
+};
+
 struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
     // n_seq configs
     std::vector<common_ngram_map> config;
@@ -2977,6 +3060,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_TUNDRA_SUFFIX:  return "tundra-suffix";
         default:                                     return "unknown";
     }
 }
@@ -3059,11 +3143,15 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                break;
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
-                n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                n_max = std::max(n_max, spec->draft.n_max_explicit ? std::max(0, spec->draft.n_max) : (int32_t) 16);
+                break;
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+                n_max = std::max(n_max, spec->draft.n_max_explicit ? std::max(0, spec->draft.n_max) : (int32_t) 5);
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -3079,6 +3167,11 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_TUNDRA_SUFFIX:
+                n_max = std::max(n_max, spec->draft.n_max_explicit
+                    ? (spec->draft.n_max > 0 ? spec->draft.n_max : (int32_t) 12)
+                    : (int32_t) (spec->has_dft() ? 8 : 12));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -3227,6 +3320,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
+    result.moe_cache_fit  = false;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
@@ -3368,10 +3462,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_TUNDRA_SUFFIX);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3483,6 +3578,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_TUNDRA_SUFFIX: {
+                impls.push_back(std::make_unique<common_speculative_impl_tundra_suffix>(config.params, n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -3502,6 +3601,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_TUNDRA_SUFFIX:
                 return false;
             default:
                 return true;

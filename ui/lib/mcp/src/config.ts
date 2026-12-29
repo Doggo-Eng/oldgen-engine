@@ -24,6 +24,11 @@ export interface McpOptions {
 	clientInfo: Implementation;
 	/** Log each transport step to the console. */
 	debug: boolean;
+	/**
+	 * Allow probeMcpAuth() to send its unauthenticated `initialize` request.
+	 * Off by default: no outbound probe leaves the client until the host enables it.
+	 */
+	allowNetworkProbe: boolean;
 	oauth: {
 		/** The name the client registers under, shown on the authorization page. */
 		clientName: string;
@@ -39,6 +44,7 @@ export interface McpOptions {
 const DEFAULT_OPTIONS: McpOptions = {
 	clientInfo: MCP_CLIENT_DEFAULTS.clientInfo,
 	debug: false,
+	allowNetworkProbe: false,
 	oauth: {
 		clientName: MCP_CLIENT_DEFAULTS.clientInfo.name,
 		returnUrl: () => new URL('/', window.location.origin).href,

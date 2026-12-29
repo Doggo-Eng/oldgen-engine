@@ -1,0 +1,7 @@
+# Post-soak staging/build outputs; the portable tarball itself is tracked intentionally.
+.stock-src-*/
+build-c1/
+build-stock/
+prebuilt/
+results-*/
+__pycache__/

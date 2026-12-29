@@ -700,6 +700,24 @@ static bool is_reordered_src0(const ggml_tensor * dst) {
            ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder;
 }
 
+// Fix 3 (OG-I0-prestage / B65): last-resort non-fatal net for a quant type that
+// slipped past ggml_backend_sycl_device_supports_op().  The real fallback is the
+// scheduler's host/CPU buffer; this pointer only keeps a mis-routed op from
+// aborting (or calling through a null function pointer).  Warn loudly and zero
+// the destination so the failure is visible and deterministic, not a crash.
+template <typename dst_t>
+static void ggml_sycl_unsupported_dequant(const void * /*x*/, dst_t * y, int64_t k, dpct::queue_ptr stream) {
+    GGML_LOG_WARN("%s: unsupported quant type reached SYCL dequant; host/CPU fallback owns this tensor\n", __func__);
+    if (stream == nullptr || k <= 0) {
+        return;
+    }
+    try {
+        stream->memset(y, 0, (size_t) k * sizeof(dst_t)).wait();
+    } catch (const sycl::exception & e) {
+        GGML_LOG_WARN("%s: fallback memset failed (%s)\n", __func__, e.what());
+    }
+}
+
 template <typename dst_t>
 static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * dst) {
     switch (type) {
@@ -830,7 +848,11 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
         default:
             break;
     }
-    GGML_ABORT("fatal error: unsupport data type=%s\n", ggml_type_name(type));
+    // Fix 3: non-fatal.  The supports_op gate routes this tensor to a host/CPU
+    // buffer; warn and hand back a safe no-op instead of GGML_ABORT.
+    GGML_LOG_WARN("%s: no SYCL dequant kernel for %s; falling back to host/CPU buffer (no abort)\n",
+                  __func__, ggml_type_name(type));
+    return ggml_sycl_unsupported_dequant<dst_t>;
 }
 
 to_fp16_sycl_t ggml_get_to_fp16_sycl(ggml_type type, ggml_tensor * dst) {
@@ -852,7 +874,10 @@ to_bf16_sycl_t ggml_get_to_bf16_sycl(ggml_type type, ggml_tensor * /*dst*/) {
         case GGML_TYPE_BF16:
             return convert_unary_sycl<sycl::ext::oneapi::bfloat16>;
         default:
-            GGML_ABORT("fatal error: unsupport data type=%s\n", ggml_type_name(type));
+            // Fix 3: non-fatal host fallback for unsupported IQ*/MXFP8 types.
+            GGML_LOG_WARN("%s: no SYCL BF16 dequant kernel for %s; falling back to host/CPU buffer (no abort)\n",
+                          __func__, ggml_type_name(type));
+            return ggml_sycl_unsupported_dequant<sycl::ext::oneapi::bfloat16>;
     }
 }
 #endif

@@ -9,6 +9,9 @@
 #include <cctype>
 #include <string>
 #include <vector>
+#include <ctime>
+#include <cstdio>
+#include <cstdlib>
 
 #ifdef GGML_USE_CPU_HBM
 #    include "hbm.h"
@@ -167,8 +170,27 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
     GGML_UNUSED(backend);
 }
 
+static double   g_c1s_sec  = 0.0;
+static uint64_t g_c1s_n    = 0;
+static int      g_c1s_on   = -1;
+
+static void c1s_dump(void) {
+    if (g_c1s_n > 0) {
+        fprintf(stderr, "C1_TIMING: cpu_splits=%llu cpu_split_s=%.3f cpu_split_us_avg=%.1f\n",
+                (unsigned long long) g_c1s_n, g_c1s_sec, g_c1s_sec*1e6/(double) g_c1s_n);
+        fflush(stderr);
+    }
+}
+
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+
+    if (g_c1s_on < 0) {
+        g_c1s_on = getenv("GGML_C1_TIMING") ? 1 : 0;
+        if (g_c1s_on) {
+            atexit(c1s_dump);
+        }
+    }
 
     struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
 
@@ -186,6 +208,16 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     cplan.abort_callback      = cpu_ctx->abort_callback;
     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cplan.use_ref             = cpu_ctx->use_ref;
+
+    if (g_c1s_on) {
+        struct timespec ts0, ts1;
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
+        const enum ggml_status st = ggml_graph_compute(cgraph, &cplan);
+        clock_gettime(CLOCK_MONOTONIC, &ts1);
+        g_c1s_sec += (double) (ts1.tv_sec - ts0.tv_sec) + 1e-9*(double) (ts1.tv_nsec - ts0.tv_nsec);
+        g_c1s_n   += 1;
+        return st;
+    }
 
     return ggml_graph_compute(cgraph, &cplan);
 }
@@ -459,6 +491,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ1_S   &&
                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
         case GGML_OP_MUL_MAT:
+            if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                return false;
+            }
             if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
                 src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
                 // the hinted matmul is an FWHT of src1 for every src0 type, which reads F32 or F16 only;
@@ -470,6 +505,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
                    (src1->type == GGML_TYPE_F16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
         case GGML_OP_MUL_MAT_ID:
+            if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                return false;
+            }
             // src1 is converted to vec_dot_type from F32 or BF16 only
             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
@@ -505,7 +543,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_IM2COL:
             // the result type picks the kernel, and only the F16 one reads an F16 input
             return (op->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) ||
-                   (op->type == GGML_TYPE_F16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16));
+                   (op->type == GGML_TYPE_F16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16)) ||
+                   (op->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32);
         case GGML_OP_IM2COL_3D:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_F32;
         case GGML_OP_SSM_SCAN:
@@ -524,6 +563,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return src1->type != GGML_TYPE_BF16 || (src0->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16);
         case GGML_OP_RMS_NORM:
             return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && op->type == src0->type;
+        case GGML_OP_SSM_CONV:
+            return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && op->type == src0->type &&
+                   src1->type == GGML_TYPE_F32;
         case GGML_OP_SOFT_MAX:
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
@@ -562,7 +604,6 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
         case GGML_OP_RMS_NORM_BACK:
-        case GGML_OP_SSM_CONV:
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
         case GGML_OP_OPT_STEP_ADAMW:

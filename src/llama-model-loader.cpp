@@ -14,6 +14,10 @@
 #include <future>
 #include <regex>
 #include <unordered_set>
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -60,6 +64,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q6_K:      name = LLAMA_FTYPE_PREFIX "Q6_K"; break;
         case LLAMA_FTYPE_MOSTLY_TQ1_0:     name = LLAMA_FTYPE_PREFIX "TQ1_0 - 1.69 bpw ternary"; break;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:     name = LLAMA_FTYPE_PREFIX "TQ2_0 - 2.06 bpw ternary"; break;
+        case LLAMA_FTYPE_MOSTLY_PTQ1_0:    name = LLAMA_FTYPE_PREFIX "PTQ1_0 - 1.75 bpw ternary"; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS:   name = LLAMA_FTYPE_PREFIX "IQ2_XXS - 2.0625 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:    name = LLAMA_FTYPE_PREFIX "IQ2_XS - 2.3125 bpw"; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_S:     name = LLAMA_FTYPE_PREFIX "IQ2_S - 2.5 bpw"; break;
@@ -409,6 +414,8 @@ namespace GGUFMeta {
     bool llama_model_loader::get_arr(enum llm_kv kid, T & result, bool required) {
         return get_arr(llm_kv(kid), result, required);
     }
+
+    template bool llama_model_loader::get_arr<float>(const std::string & key, std::vector<float> & result, bool required);
 
     template bool llama_model_loader::get_arr<std::vector<std::string>>(enum llm_kv kid, std::vector<std::string> & result, bool required);
     template bool llama_model_loader::get_arr<std::array<int32_t, 512>>(enum llm_kv kid, std::array<int32_t, 512> & result, bool required);
@@ -854,6 +861,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q6_K:    ftype = LLAMA_FTYPE_MOSTLY_Q6_K;    break;
             case GGML_TYPE_TQ1_0:   ftype = LLAMA_FTYPE_MOSTLY_TQ1_0;   break;
             case GGML_TYPE_TQ2_0:   ftype = LLAMA_FTYPE_MOSTLY_TQ2_0;   break;
+            case GGML_TYPE_PTQ1_0:  ftype = LLAMA_FTYPE_MOSTLY_PTQ1_0;  break;
             case GGML_TYPE_IQ2_XXS: ftype = LLAMA_FTYPE_MOSTLY_IQ2_XXS; break;
             case GGML_TYPE_IQ2_XS:  ftype = LLAMA_FTYPE_MOSTLY_IQ2_XS;  break;
             case GGML_TYPE_IQ2_S:   ftype = LLAMA_FTYPE_MOSTLY_IQ2_S;   break;
@@ -1414,6 +1422,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         if (!buft) {
+            if (!buft_list->empty() && buft_list->front().second != nullptr) {
+                auto * cand_dev = ggml_backend_buft_get_device(buft_list->front().second);
+                auto * cand_reg = cand_dev ? ggml_backend_dev_backend_reg(cand_dev) : nullptr;
+                if (cand_reg && std::strncmp(ggml_backend_reg_name(cand_reg), "SYCL", 4) == 0) {
+                    using sycl_og33_bytes_fn_t = size_t (*)(const char *, int64_t, int64_t, int64_t);
+                    auto * fn = (sycl_og33_bytes_fn_t) ggml_backend_reg_get_proc_address(
+                        cand_reg, "ggml_backend_sycl_og33_tensor_bytes");
+                    if (fn && fn(tn.str().c_str(), t_meta->ne[0], t_meta->ne[1], t_meta->ne[2]) > 0) {
+                        t_meta->type = GGML_TYPE_IQ1_S;
+                        t_meta->nb[0] = ggml_type_size(t_meta->type);
+                        t_meta->nb[1] = ggml_row_size(t_meta->type, t_meta->ne[0]);
+                        for (int dim = 2; dim < GGML_MAX_DIMS; ++dim) {
+                            t_meta->nb[dim] = t_meta->nb[dim - 1] * t_meta->ne[dim - 1];
+                        }
+                    }
+                }
+            }
             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
@@ -1497,12 +1522,43 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
-        // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+    ggml_tensor t_meta = *cur;
+
+    // Unsloth's GGUFs store the Engram table (per_layer_token_embd.weight) as MXFP8 in a type-43
+    // (F8_E4M3) tensor: 33 bytes per 32 values, [E8M0 scale, 32 E4M3 codes]. The GGUF type alone
+    // cannot tell the two apart, so use the tensor's span in its file: a plain F8_E4M3 tensor spans
+    // one byte per value, an MXFP8 one spans 33/32 bytes per value.
+    bool is_mxfp8 = false;
+    if (t_meta.type == GGML_TYPE_F8_E4M3 && tn.str() == "per_layer_token_embd.weight") {
+        const auto * w = get_weight(tn.str().c_str());
+        if (w != nullptr) {
+            size_t end = files.at(w->idx)->size();
+            for (const auto & it : weights_map) {
+                if (it.second.idx == w->idx && it.second.offs > w->offs) {
+                    end = std::min(end, it.second.offs);
+                }
+            }
+            const size_t span = end - w->offs;
+            const size_t nbytes = ggml_nbytes(&t_meta);
+            if (span == nbytes / 32 * 33) {
+                t_meta.type = GGML_TYPE_MXFP8;
+                t_meta.nb[0] = ggml_type_size(t_meta.type);
+                t_meta.nb[1] = ggml_row_size(t_meta.type, t_meta.ne[0]);
+                for (int dim = 2; dim < GGML_MAX_DIMS; ++dim) {
+                    t_meta.nb[dim] = t_meta.nb[dim - 1]*t_meta.ne[dim - 1];
+                }
+                is_mxfp8 = true;
+                LLAMA_LOG_INFO("%s: tensor %s is MXFP8 (%zu bytes on disk)\
+", __func__, tn.str().c_str(), span);
+            }
+        }
     }
 
-    ggml_tensor t_meta = *cur;
+    if (flags & TENSOR_READ_LAZY) {
+        // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
+        is_lazy = lazy.add(tn.str(), &t_meta, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+    }
+
     if (flags & TENSOR_ALLOW_RESHAPE) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
@@ -1516,7 +1572,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
-    GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+    GGML_ASSERT(is_mxfp8 || ggml_nbytes(&t_meta) == ggml_nbytes(cur));
 
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
@@ -1565,6 +1621,11 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
             }
             scale_name += ".scale";
             if (!created.count(scale_name)) {
+                if (t->type == GGML_TYPE_F8_E4M3 && std::strcmp(ggml_get_name(t), "per_layer_token_embd.weight") == 0) {
+                    LLAMA_LOG_WARN("%s: tensor '%s' of type %s has no '%s'; assuming implicit unit scale (1.0)\n",
+                        __func__, ggml_get_name(t), ggml_type_name(t->type), scale_name.c_str());
+                    continue;
+                }
                 throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing or not used by this architecture; re-convert the model",
                     ggml_get_name(t), ggml_type_name(t->type), scale_name.c_str()));
             }
@@ -1607,7 +1668,10 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            const bool has_c1_sidecar =
+                (std::getenv("GGML_C1_MIXED_TABLE") != nullptr && *std::getenv("GGML_C1_MIXED_TABLE") != '\0') ||
+                (std::getenv("GGML_C1_FITQ2_DIR")   != nullptr && *std::getenv("GGML_C1_FITQ2_DIR")   != '\0');
+            const size_t prefetch_size = (prefetch && use_mmap && !has_c1_sidecar) ? -1 : 0;
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
@@ -1666,6 +1730,134 @@ static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges 
     }
 
     return res;
+}
+
+static bool is_superseded_by_c1_sidecar(const char * tensor_name) {
+    if (!tensor_name || !*tensor_name) {
+        return false;
+    }
+    static const std::unordered_set<std::string> superseded = []() {
+        std::unordered_set<std::string> names;
+        const char * tpath = std::getenv("GGML_C1_MIXED_TABLE");
+        if (!tpath || !*tpath) {
+            return names;
+        }
+        FILE * f = std::fopen(tpath, "rb");
+        if (!f) {
+            return names;
+        }
+        char magic[8];
+        uint32_t ver = 0, nt = 0;
+        if (std::fread(magic, 1, 8, f) != 8 || std::memcmp(magic, "OG33MIX1", 8) != 0 ||
+            std::fread(&ver, 4, 1, f) != 1 || std::fread(&nt, 4, 1, f) != 1 || ver != 1) {
+            std::fclose(f);
+            return names;
+        }
+        // Each record in OG33MIX1: char name[96]; uint64_t ne, n00, n01; followed by ne * 24-byte expert entries
+        if (nt > 4096) {
+            std::fclose(f);
+            return names;
+        }
+        for (uint32_t i = 0; i < nt; ++i) {
+            char name[96];
+            uint64_t hdr[3] = {0, 0, 0};
+            if (std::fread(name, 1, 96, f) != 96 || std::fread(hdr, 8, 3, f) != 3) {
+                break;
+            }
+            name[95] = '\0';
+            names.emplace(name);
+            if (hdr[0] > 1024) {
+                break;
+            }
+            const uint64_t skip_bytes = hdr[0] * 24ull; // sizeof(c1_mixed_expert) == 24 (uint64_t offset, uint32_t type, uint32_t row_bytes, uint64_t bytes)
+            if (::fseeko(f, (off_t) skip_bytes, SEEK_CUR) != 0) {
+                break;
+            }
+        }
+        std::fclose(f);
+        if (!names.empty()) {
+            LLAMA_LOG_INFO("OG_SIDECAR_UNMAP: skipping base-GGUF prefetch for %zu routed-expert tensors superseded by %s\n",
+                           names.size(), tpath);
+        }
+        return names;
+    }();
+    static const std::unordered_set<std::string> fitq2_superseded = []() {
+        std::unordered_set<std::string> names;
+        const char * env_dir = std::getenv("GGML_C1_FITQ2_DIR");
+        if (!env_dir || !*env_dir) {
+            return names;
+        }
+        struct LpStat { int count = 0; int max_e = -1; };
+        std::unordered_map<int, LpStat> stats[3]; // 0=gate, 1=up, 2=down
+        std::string dirs(env_dir);
+        size_t pos = 0;
+        while (pos < dirs.size()) {
+            const size_t sep = dirs.find(':', pos);
+            const std::string dir = dirs.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos);
+            pos = (sep == std::string::npos) ? dirs.size() : sep + 1;
+            if (dir.empty()) continue;
+            FILE * f = std::fopen((dir + "/fitq_manifest.json").c_str(), "rb");
+            if (!f) continue;
+            ::fseeko(f, 0, SEEK_END);
+            const off_t sz = ::ftello(f);
+            if (sz <= 0 || (uint64_t) sz > 64ull * 1024ull * 1024ull) { std::fclose(f); continue; }
+            if (::fseeko(f, 0, SEEK_SET) != 0) { std::fclose(f); continue; }
+            std::string js((size_t) sz, '\0');
+            if (std::fread(&js[0], 1, (size_t) sz, f) != (size_t) sz) { std::fclose(f); continue; }
+            std::fclose(f);
+            const std::string key = ".mlp.experts.";
+            size_t cur = 0;
+            while ((cur = js.find(key, cur)) != std::string::npos) {
+                // Walk backwards to "layers.<L>"
+                size_t lp = js.rfind("layers.", cur);
+                if (lp == std::string::npos || cur - lp > 16) { cur += key.size(); continue; }
+                int layer = 0;
+                size_t i = lp + 7;
+                while (i < cur && js[i] >= '0' && js[i] <= '9') {
+                    layer = layer * 10 + (js[i] - '0');
+                    if (layer >= 256) break;
+                    ++i;
+                }
+                if (i != cur || layer >= 256) { cur += key.size(); continue; }
+                size_t ep = cur + key.size();
+                if (ep >= js.size() || js[ep] < '0' || js[ep] > '9') { cur = ep; continue; }
+                int expert = 0;
+                while (ep < js.size() && js[ep] >= '0' && js[ep] <= '9') {
+                    expert = expert * 10 + (js[ep] - '0');
+                    if (expert >= 1024) break;
+                    ++ep;
+                }
+                if (ep >= js.size() || js[ep] != '.' || expert >= 1024) { cur = ep; continue; }
+                size_t te = js.find('"', ep + 1);
+                if (te == std::string::npos) break;
+                const std::string tag = js.substr(ep + 1, te - (ep + 1));
+                auto mark = [&](int p) {
+                    auto & st = stats[p][layer];
+                    st.count++;
+                    if (expert > st.max_e) st.max_e = expert;
+                };
+                if (tag == "gate" || tag == "gate_proj") mark(0);
+                else if (tag == "up" || tag == "up_proj") mark(1);
+                else if (tag == "down" || tag == "down_proj") mark(2);
+                else if (tag == "gate_up" || tag == "gate_up_proj") { mark(0); mark(1); }
+                cur = te;
+            }
+        }
+        static const char * kProjNames[3] = {"gate_exps", "up_exps", "down_exps"};
+        for (int p = 0; p < 3; ++p) {
+            for (const auto & kv : stats[p]) {
+                if (kv.second.count >= 64 && kv.second.count >= (kv.second.max_e + 1)) {
+                    names.emplace("blk." + std::to_string(kv.first) + ".ffn_" + kProjNames[p] + ".weight");
+                }
+            }
+        }
+        if (!names.empty()) {
+            LLAMA_LOG_INFO("OG_FITQ2_UNMAP: skipping base-GGUF prefetch for %zu routed-expert tensors superseded by %s\n",
+                           names.size(), env_dir);
+        }
+        return names;
+    }();
+    return superseded.count(tensor_name) > 0 || fitq2_superseded.count(tensor_name) > 0;
 }
 
 std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx) const {
@@ -1878,6 +2070,31 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+        const size_t raw_weight_nbytes = ggml_nbytes(weight->tensor);
+
+        if (cur->buffer && !ggml_backend_buffer_is_host(cur->buffer)) {
+            auto * cur_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cur->buffer));
+            auto * cur_reg = cur_dev ? ggml_backend_dev_backend_reg(cur_dev) : nullptr;
+            if (cur_reg && std::strncmp(ggml_backend_reg_name(cur_reg), "SYCL", 4) == 0) {
+                using sycl_og33_upload_fn_t = bool (*)(struct ggml_tensor *);
+                auto * up_fn = (sycl_og33_upload_fn_t) ggml_backend_reg_get_proc_address(
+                    cur_reg, "ggml_backend_sycl_og33_upload_tensor");
+                if (up_fn && up_fn(cur)) {
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+                    if ((use_mmap || lazy.has(cur)) && raw_weight_nbytes > 0) {
+                        const auto & mapping = mappings.at(weight->idx);
+                        uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
+                        const size_t ps = (size_t) sysconf(_SC_PAGESIZE);
+                        const uintptr_t p0 = ((uintptr_t) data) & ~(uintptr_t) (ps - 1);
+                        const size_t plen = (((uintptr_t) data + raw_weight_nbytes - p0) + ps - 1) & ~(ps - 1);
+                        (void) posix_madvise((void *) p0, plen, POSIX_MADV_DONTNEED);
+                    }
+#endif
+                    size_done += raw_weight_nbytes;
+                    continue;
+                }
+            }
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 
@@ -1905,11 +2122,23 @@ bool llama_model_loader::load_all_data(
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
 
-                // locking a lazy tensor would fault all of it in, which is what lazy avoids
-                if (lmlocks && !lazy.has(cur)) {
+                // locking a lazy or sidecar-superseded tensor would fault all of it in
+                const bool superseded = is_superseded_by_c1_sidecar(ggml_get_name(cur));
+                if (lmlocks && !lazy.has(cur) && !superseded) {
                     const auto & lmlock = lmlocks->at(weight->idx);
                     lmlock->grow_to(weight->offs + n_size);
                 }
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+                const bool has_c1_sidecar =
+                    (std::getenv("GGML_C1_MIXED_TABLE") != nullptr && *std::getenv("GGML_C1_MIXED_TABLE") != '\0') ||
+                    (std::getenv("GGML_C1_FITQ2_DIR")   != nullptr && *std::getenv("GGML_C1_FITQ2_DIR")   != '\0');
+                if (has_c1_sidecar && !lazy.has(cur) && n_size > 0) {
+                    const size_t ps = (size_t) sysconf(_SC_PAGESIZE);
+                    const uintptr_t p0 = ((uintptr_t) data) & ~(uintptr_t) (ps - 1);
+                    const size_t plen = (((uintptr_t) data + n_size - p0) + ps - 1) & ~(ps - 1);
+                    (void) posix_madvise((void *) p0, plen, superseded ? POSIX_MADV_DONTNEED : POSIX_MADV_WILLNEED);
+                }
+#endif
 
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);

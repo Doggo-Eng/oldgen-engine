@@ -367,6 +367,8 @@ struct cmd_params {
     std::vector<bool>                repack;
     std::vector<size_t>              fit_params_target;
     std::vector<uint32_t>            fit_params_min_ctx;
+    size_t                           moe_cache_mib = 0;
+    float                            moe_cache_cpu_share = 0.0f;
     ggml_numa_strategy               numa;
     int                              reps;
     ggml_sched_priority              prio;
@@ -376,6 +378,7 @@ struct cmd_params {
     bool                             no_warmup;
     output_formats                   output_format;
     output_formats                   output_format_stderr;
+    std::vector<std::string>         shards;
 };
 
 static const cmd_params cmd_params_defaults = {
@@ -413,6 +416,8 @@ static const cmd_params cmd_params_defaults = {
     /* repack               */ { llama_model_default_params().use_extra_bufts },
     /* fit_params_target    */ { 0 },
     /* fit_params_min_ctx   */ { 0 },
+    /* moe_cache_mib        */ 0,
+    /* moe_cache_cpu_share  */ 0.0f,
     /* numa                 */ GGML_NUMA_STRATEGY_DISABLED,
     /* reps                 */ 5,
     /* prio                 */ GGML_SCHED_PRIO_NORMAL,
@@ -422,6 +427,7 @@ static const cmd_params cmd_params_defaults = {
     /* no_warmup            */ false,
     /* output_format        */ MARKDOWN,
     /* output_format_stderr */ NONE,
+    /* shards               */ {},
 };
 
 static void print_usage(int /* argc */, char ** argv) {
@@ -448,6 +454,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("\n");
     printf("test parameters:\n");
     printf("  -m, --model <filename>                            (default: %s)\n", join(cmd_params_defaults.model, ",").c_str());
+    printf("  --shard <filename,...>                            extra GGUF shards for the model (alias: --ple)\n");
     printf("  -hf, -hfr, --hf-repo <user>/<model>[:quant]       Hugging Face model repository; quant is optional, case-insensitive\n");
     printf("                                                    default to Q4_K_M, or falls back to the first file in the repo if Q4_K_M doesn't exist.\n");
     printf("                                                    example: ggml-org/GLM-4.7-Flash-GGUF:Q4_K_M\n");
@@ -472,6 +479,8 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  --poll <0...100>                                  (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
     printf("  -ngl, --n-gpu-layers <n>                          (default: %s)\n", join(cmd_params_defaults.n_gpu_layers, ",").c_str());
     printf("  -ncmoe, --n-cpu-moe <n>                           (default: %s)\n", join(cmd_params_defaults.n_cpu_moe, ",").c_str());
+    printf("  --moe-cache-mib <n>                               (default: %zu)\n", cmd_params_defaults.moe_cache_mib);
+    printf("  --moe-cache-cpu-share <f>                         (default: %.2f)\n", cmd_params_defaults.moe_cache_cpu_share);
     printf("  -sm, --split-mode <none|layer|row|tensor>         (default: %s)\n", join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
     printf("  -mg, --main-gpu <i>                               (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
     printf("  -nkvo, --no-kv-offload <0|1>                      (default: %s)\n", join(cmd_params_defaults.no_kv_offload, ",").c_str());
@@ -535,6 +544,13 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = string_split<std::string>(argv[i], split_delim);
                 params.model.insert(params.model.end(), p.begin(), p.end());
+            } else if (arg == "--shard" || arg == "--ple") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+                params.shards.insert(params.shards.end(), p.begin(), p.end());
             } else if (arg == "-hf" || arg == "-hfr" || arg == "--hf-repo") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -706,6 +722,22 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = parse_int_range(argv[i]);
                 params.n_cpu_moe.insert(params.n_cpu_moe.end(), p.begin(), p.end());
+            } else if (arg == "--moe-cache-mib") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.moe_cache_mib = std::stoull(argv[i]);
+            } else if (arg == "--moe-cache-cpu-share") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.moe_cache_cpu_share = std::stof(argv[i]);
+                if (params.moe_cache_cpu_share < 0.0f || params.moe_cache_cpu_share > 1.0f) {
+                    invalid_param = true;
+                    break;
+                }
             } else if (llama_supports_rpc() && (arg == "-rpc" || arg == "--rpc")) {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1209,6 +1241,9 @@ struct cmd_params_instance {
     bool               repack;
     size_t             fit_target;
     uint32_t           fit_min_ctx;
+    size_t             moe_cache_mib;
+    float              moe_cache_cpu_share;
+    std::vector<std::string> shards;
 
     llama_model_params to_llama_mparams() const {
         llama_model_params mparams = llama_model_default_params();
@@ -1265,7 +1300,7 @@ struct cmd_params_instance {
     }
 
     bool equal_mparams(const cmd_params_instance & other) const {
-        return model == other.model && n_gpu_layers == other.n_gpu_layers && n_cpu_moe == other.n_cpu_moe &&
+        return model == other.model && shards == other.shards && n_gpu_layers == other.n_gpu_layers && n_cpu_moe == other.n_cpu_moe &&
                split_mode == other.split_mode &&
                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
@@ -1286,6 +1321,8 @@ struct cmd_params_instance {
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
         cparams.swa_full        = false;
+        cparams.moe_cache_size  = moe_cache_mib*1024*1024;
+        cparams.moe_cache_cpu_share = moe_cache_cpu_share;
 
         return cparams;
     }
@@ -1357,6 +1394,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .moe_cache_mib         = */ params.moe_cache_mib,
+                /* .moe_cache_cpu_share   = */ params.moe_cache_cpu_share,
+                /* .shards                = */ params.shards,
             };
             instances.push_back(instance);
         }
@@ -1395,6 +1435,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .moe_cache_mib         = */ params.moe_cache_mib,
+                /* .moe_cache_cpu_share   = */ params.moe_cache_cpu_share,
+                /* .shards                = */ params.shards,
             };
             instances.push_back(instance);
         }
@@ -1433,6 +1476,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .moe_cache_mib         = */ params.moe_cache_mib,
+                /* .moe_cache_cpu_share   = */ params.moe_cache_cpu_share,
+                /* .shards                = */ params.shards,
             };
             instances.push_back(instance);
         }
@@ -2323,7 +2369,9 @@ int llama_bench(int argc, char ** argv) {
             uint32_t n_ctx_needed = std::max<uint32_t>(inst.n_prompt + inst.n_gen + inst.n_depth, inst.fit_min_ctx);
             cparams.n_ctx = std::max(cparams.n_ctx, n_ctx_needed);
 
-            common_fit_params({ inst.model }, &mparams, &cparams,
+            std::vector<std::string> fit_paths = inst.shards;
+            fit_paths.insert(fit_paths.begin(), inst.model);
+            common_fit_params(fit_paths, &mparams, &cparams,
                 fit_tensor_split.data(),
                 fit_overrides.data(),
                 margins.data(),
@@ -2338,7 +2386,19 @@ int llama_bench(int argc, char ** argv) {
                 llama_model_free(lmodel);
             }
 
-            lmodel = llama_model_load_from_file(inst.model.c_str(), mparams);
+            if (inst.shards.empty()) {
+                lmodel = llama_model_load_from_file(inst.model.c_str(), mparams);
+            } else {
+                // Model-package layout: main file carries the metadata KVs and
+                // every tensor lives in an extra shard (--shard).
+                std::vector<const char *> paths;
+                paths.reserve(1 + inst.shards.size());
+                paths.push_back(inst.model.c_str());
+                for (const auto & shard : inst.shards) {
+                    paths.push_back(shard.c_str());
+                }
+                lmodel = llama_model_load_from_splits(paths.data(), paths.size(), mparams);
+            }
             if (lmodel == NULL) {
                 fprintf(stderr, "%s: error: failed to load model '%s'\n", __func__, inst.model.c_str());
                 return 1;

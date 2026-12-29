@@ -703,7 +703,7 @@ template <typename T> static constexpr bool fg_plain_type() {
 // weight of another format is declined: its reorder, if it has one (iq3_s, iq3_xxs for the mat-vec),
 // is laid out for another kernel.
 template <typename T> static constexpr bool fg_reorder_layout() {
-    return std::is_same_v<T, block_q8_0> || std::is_same_v<T, block_q2_K> || std::is_same_v<T, block_q3_K> ||
+    return std::is_same_v<T, block_q4_0> || std::is_same_v<T, block_q8_0> || std::is_same_v<T, block_q2_K> || std::is_same_v<T, block_q3_K> ||
            std::is_same_v<T, block_q4_K> || std::is_same_v<T, block_q5_K> || std::is_same_v<T, block_q6_K> ||
            std::is_same_v<T, block_iq3_xxs> || std::is_same_v<T, block_iq3_s> || std::is_same_v<T, block_iq2_xxs> ||
            std::is_same_v<T, block_iq2_xs> || std::is_same_v<T, block_iq2_s> || std::is_same_v<T, block_iq4_nl> ||

@@ -1,191 +1,68 @@
-# Contributors
+# Contributing under OldGen Engine
 
-The project differentiates between 3 levels of contributors:
+These rules cover code, recipes, and bug reports submitted under the OldGen Engine name to external upstream repositories. A sloppy upstream pull request (PR) wastes maintainer time and burns trust faster than submitting nothing.
 
-- Contributors: people who have contributed before (no special privileges)
-- Collaborators (Triage): people with significant contributions, who may be responsible for some parts of the code, and are expected to maintain and review contributions for the code they own
-- Maintainers: responsible for reviewing and merging PRs, after approval from the code owners
+## 1. Evidence first
 
-# AI Usage
+We do not open a PR on theory, memory, or "it compiled."
 
-If you use AI tools, see [AGENTS.md](AGENTS.md).
+Bug fixes need a reproducible failure: the minimal command, the exact input, and the captured stack trace or log line. Add a regression test when you can, ideally one that fails before the patch and passes after.
 
-# Pull requests (for contributors & collaborators)
+Performance changes need before and after numbers on identical hardware, identical flags, and an identical commit base. Put the commands and raw tool output (`llama-bench`, `llama-perplexity`, or whatever you ran) inside a `<details>` block and name the exact hardware and backend.
 
-### Before you start
+Recipes and hardware validations must pass every upstream gate before submission. If one gate fails, keep the run internal.
 
-- Search for existing discussions and PRs first
-- Bug-fix PRs must include a reproducible issue and usually a regression test that fails before the change
-- Prefer simple and small PRs when possible
-- If you are a new contributor
-  - Limit your open PRs to 1
-  - Do not submit trivial fixes (e.g. typos, formatting changes)
+> Example: a Strix Halo vLLM / AMD Radeon Open Compute (ROCm) Activation-aware Weight Quantization (AWQ) run passed 5 of 6 `local-ai-registry` gates at 10.9 tokens per second (tok/s) against a 15.0 floor. That is why we wait until all 6 pass.
 
-### Preparing your PR
+We learned the same lesson from a two-ended Remote Procedure Call (RPC) hang: capture both endpoints' stacks (both showed `tcp_recvmsg`), match them to the `llama-server` Process IDs (PIDs), the build Secure Hash Algorithm (SHA) (`a45f662666294b48e2c9a344903dde268d27a99e`), and the exact client and server flags before blaming ROCm or filing upstream. That habit is far cheaper than retracting a bad issue.
 
-- llama.cpp uses the ggml tensor library for model evaluation. If you are unfamiliar with ggml, consider taking a look at the [examples in the ggml repository](https://github.com/ggml-org/ggml/tree/master/examples/). [simple](https://github.com/ggml-org/ggml/tree/master/examples/simple) shows the bare minimum for using ggml. [gpt-2](https://github.com/ggml-org/ggml/tree/master/examples/gpt-2) has minimal implementations for language model inference using GPT-2. [mnist](https://github.com/ggml-org/ggml/tree/master/examples/mnist) demonstrates how to train and evaluate a simple image classifier
-- Test your changes:
-  - Execute [the full CI locally on your machine](ci/README.md) before publishing
-  - Verify that the perplexity and the performance are not affected negatively by your changes (use `llama-perplexity` and `llama-bench`)
-  - If you modified the `ggml` source, run the `test-backend-ops` tool to check whether different backend implementations of the `ggml` operators produce consistent results (this requires access to at least two different `ggml` backends)
-  - If you modified a `ggml` operator or added a new one, add the corresponding test cases to `test-backend-ops`
-- Create separate PRs for each feature or fix:
-  - Avoid combining unrelated changes in a single PR
-  - When adding support for a new model or feature, focus on **CPU support only** in the initial PR unless you have a good reason not to. Add support for other backends like CUDA in follow-up PRs
-  - In particular, adding new data types (extension of the `ggml_type` enum) carries with it a disproportionate maintenance burden. As such, to add a new quantization type you will need to meet the following *additional* criteria *at minimum*:
-    - convert a small model to GGUF using the new type and upload it to HuggingFace
-    - provide [perplexity](https://github.com/ggml-org/llama.cpp/tree/master/tools/perplexity) comparisons to FP16/BF16 (whichever is the native precision) as well as to types of similar size
-    - provide KL divergence data calculated vs. the FP16/BF16 (whichever is the native precision) version for both the new type as well as types of similar size
-    - provide [performance data](https://github.com/ggml-org/llama.cpp/tree/master/tools/llama-bench) for the new type in comparison to types of similar size on pure CPU
-- Consider allowing write access to your branch for faster reviews, as reviewers can push commits directly
+When checking schemas or binary mismatches, inspect the running binary (`/proc/<pid>/exe`, `ldd`, `maps`) and the actual GPT-Generated Unified Format (GGUF) metadata keys (like `inkling2.attention.qk_clip`) rather than guessing from a stale build tree.
 
-### After submitting your PR
+## 2. One PR, one concern
 
-- Expect requests for modifications to ensure the code meets llama.cpp's standards for quality and long-term maintainability
-- Maintainers will rely on your insights and approval when making a final decision to approve and merge a PR
-- If your PR becomes stale, rebase it on top of latest `master` to get maintainers attention
-- Consider adding yourself to [CODEOWNERS](CODEOWNERS) to indicate your availability for fixing related issues and reviewing related PRs
+Keep diffs small enough that a tired maintainer can review them in one sitting. Split changes by layer following `llama.cpp`'s conventions (and vLLM's 500 Lines of Code (LOC) Request for Comments (RFC) threshold):
 
-# Pull requests (for maintainers)
+- New model support is separate from backend optimizations. CPU operations may ride along with a new model, while Compute Unified Device Architecture (CUDA), ROCm, Vulkan, and Metal go in follow-ups.
+- Model support does not mix with `llama-server` changes.
+- Jinja engine changes (`common/jinja`) get their own PR.
+- Avoid release-tag merges or stacked mega-branches unless a maintainer asks for one.
 
-- Squash-merge PRs
-- Use the following format for the squashed commit title: `<module> : <commit title> (#<issue_number>)`. For example: `utils : fix typo in utils.py (#1234)`
-- Optionally pick a `<module>` from here: https://github.com/ggml-org/llama.cpp/wiki/Modules
-- Let other maintainers merge their own PRs
-- When merging a PR, make sure you have a good understanding of the changes
-- If a PR does not warrant a new release, add `[no release]` in the squashed commit to spare CI resources
-- Be mindful of maintenance: most of the work going into a feature happens after the PR is merged. If the PR author is not committed to contribute long-term, someone else needs to take responsibility (you)
-- Add the ["merge ready"](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr+is%3Aopen+draft%3Ano+sort%3Aupdated-desc+label%3A%22merge+ready%22+) label to a PR to indicate when a PR can be fast-merged without waiting for 2 independent reviews. [(more info)](https://github.com/ggml-org/llama.cpp/pull/26178)
-- Wait for CI results before merging
+Reuse existing code before inventing a new op, helper, or binary. On `llama.cpp` PR `#32187`, reviewer `am17an` rejected a standalone banded attention op and asked to extend existing flash attention instead. `#32187` (`+7178/-119`, 76 files) closed unmerged, whereas member PR `#32205` reused existing kernels and `#32218` (`+692/-74`, 16 files) merged cleanly.
 
-Maintainers reserve the right to decline review or close pull requests for any reason, without any questions, particularly under any of the following conditions:
-- The proposed change is already mentioned in the roadmap or an existing issue, and it has been assigned to someone.
-- The pull request duplicates an existing one.
-- The contributor fails to adhere to this contributing guide or the AI policy.
-- The change doesn't fit the existing architecture, or is too complex to justify its benefit.
+Do not open standalone PRs for a single typo, isolated formatting tweak, or rename. Fold minor cleanup into real work.
 
-# Coding guidelines
+## 3. Duplicate and roadmap check before coding
 
-- Avoid adding third-party dependencies, extra files, extra headers, etc.
-- Always consider cross-compatibility with other operating systems and architectures
-- Avoid fancy-looking modern STL constructs, use basic `for` loops, avoid templates, keep it simple
-- Vertical alignment makes things more readable and easier to batch edit
-- Clean-up any trailing whitespaces, use 4 spaces for indentation, brackets on the same line, `void * ptr`, `int & a`
-- Use sized integer types such as `int32_t` in the public API, e.g. `size_t` may also be appropriate for allocation sizes or byte offsets
-- Declare structs with `struct foo {}` instead of `typedef struct foo {} foo`
-    - In C++ code omit optional `struct` and `enum` keyword whenever they are not necessary
-    ```cpp
-    // OK
-    llama_context * ctx;
-    const llama_rope_type rope_type;
+Before editing a line of patch code:
 
-    // not OK
-    struct llama_context * ctx;
-    const enum llama_rope_type rope_type;
-    ```
+1. Search upstream issues, discussions, and open PRs (`gh search issues`, `gh pr list --state open --search`).
+2. Check recent commits on the files you plan to touch with `git log --oneline -n 20 -- <file>` and `git blame` so you catch recurring reviewer feedback.
+3. Respect new-contributor PR caps: `ggml-org/llama.cpp` allows at most one open PR until you have a merged PR (drafts still count), and `vllm-project/vllm` allows at most six without write access.
+4. If someone else already has a PR in flight, do not compete with it. Offer review, hardware testing (like a Strix Halo `gfx1151` bench run), or explain a materially different approach on the issue first.
 
-    _(NOTE: this guideline is yet to be applied to the `llama.cpp` codebase. New code should follow this guideline.)_
+## 4. Maintainer review before submit
 
-- Try to follow the existing patterns in the code (indentation, spaces, etc.). In case of doubt use `clang-format` (from clang-tools v15+) to format the added code
-- For anything not covered in the current guidelines, refer to the [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)
-- Tensors store data in row-major order. We refer to dimension 0 as columns, 1 as rows, 2 as matrices
-- Matrix multiplication is unconventional: [`C = ggml_mul_mat(ctx, A, B)`](https://github.com/ggml-org/llama.cpp/blob/880e352277fc017df4d5794f0c21c44e1eae2b84/ggml.h#L1058-L1064) means $C^T = A B^T \Leftrightarrow C = B A^T.$
+Every OldGen Engine PR clears two checks before touching a public repo.
 
-![matmul](media/matmul.png)
+First, run the automated and upstream self-checks locally:
 
-# Naming guidelines
+- Check `git status` and `git diff` against the base to make sure scratch notes, debug logs, and local scripts stayed out.
+- Run upstream linters and Continuous Integration (CI) checks (`pre-commit` for vLLM; `ci/README.md`, `code-style.yml`, `editorconfig.yml`, and `test-backend-ops` for `llama.cpp`).
+- Walk through the upstream self-review rules. For `llama.cpp`, that is `skills/code-review/SKILL.md`: scope and quick-reject gates, security bounds checks, and shared-caller regressions.
+- Scrub private details: mesh IPs, internal machine names, usernames, tokens, and private notes paths.
 
-- Use `snake_case` for function, variable and type names
-- Naming usually optimizes for longest common prefix (see https://github.com/ggml-org/ggml/pull/302#discussion_r1243240963)
+Second, a maintainer review verifies four things: the problem statement stands on its own, every claim carries attached evidence, the diff is the smallest change that works, and commit trailers plus AI disclosures match the target repo. The maintainer (`Doggo-Eng`) approves before any public `git push`, PR creation, or comment.
 
-    ```cpp
-    // not OK
-    int small_number;
-    int big_number;
+## 5. What reviewers reject
 
-    // OK
-    int number_small;
-    int number_big;
-    ```
+- Pure-agent or unreviewed generated diffs, verbose prose stuffed with emoji or walls of bullets, hallucinated APIs (one `llama.cpp` PR referenced a nonexistent "Minja"), or code the human submitter cannot explain.
+- Speedup claims without hardware or backend details, missing `pytest` or `test-backend-ops` summaries, or untested shared code paths.
+- Scope creep: unrelated refactors, speculative per-model command-line interface (CLI) flags in `llama.cpp`, new CLI binaries without prior maintainer discussion, or skipping an RFC on a vLLM change over 500 LOC.
+- Locked contributor branches: leaving `maintainer_can_modify: false` ("Allow edits by maintainers" unchecked) stalls rebases and bot updates.
+- Missing legal or AI disclosures: skipping `Signed-off-by:` on Developer Certificate of Origin (DCO) repos (vLLM), or deleting the PR template checklist and AI disclosure section (`llama.cpp`).
 
-- Enum values are always in upper case and prefixed with the enum name
+## 6. Legal and provenance baseline
 
-    ```cpp
-    enum llama_vocab_type {
-        LLAMA_VOCAB_TYPE_NONE = 0,
-        LLAMA_VOCAB_TYPE_SPM  = 1,
-        LLAMA_VOCAB_TYPE_BPE  = 2,
-        LLAMA_VOCAB_TYPE_WPM  = 3,
-        LLAMA_VOCAB_TYPE_UGM  = 4,
-        LLAMA_VOCAB_TYPE_RWKV = 5,
-    };
-    ```
+Contributions follow `outbound = inbound` under the target repository's license: MIT for `llama.cpp`, Apache-2.0 for vLLM, and check `LICENSE` before sending code anywhere else. Never paste proprietary code, third-party copyleft code, or unverified generated snippets into an MIT or Apache-2.0 project.
 
-- The general naming pattern is `<class>_<method>`, with `<method>` being `<action>_<noun>`
-
-    ```cpp
-    llama_model_init();           // class: "llama_model",         method: "init"
-    llama_sampler_chain_remove(); // class: "llama_sampler_chain", method: "remove"
-    llama_sampler_get_seed();     // class: "llama_sampler",       method: "get_seed"
-    llama_set_embeddings();       // class: "llama_context",       method: "set_embeddings"
-    llama_n_threads();            // class: "llama_context",       method: "n_threads"
-    llama_adapter_lora_free();    // class: "llama_adapter_lora",  method: "free"
-    ```
-
-    - The `get` `<action>` can be omitted
-    - The `<noun>` can be omitted if not necessary
-    - The `_context` suffix of the `<class>` is optional. Use it to disambiguate symbols when needed
-    - Use `init`/`free` for constructor/destructor `<action>`
-
-- Use the `_t` suffix when a type is supposed to be opaque to the user - it's not relevant to them if it is a struct or anything else
-
-    ```cpp
-    typedef struct llama_context * llama_context_t;
-
-    enum llama_pooling_type llama_pooling_type(const llama_context_t ctx);
-    ```
-
-    _(NOTE: this guideline is yet to be applied to the `llama.cpp` codebase. New code should follow this guideline)_
-
-- C/C++ filenames are all lowercase with dashes. Headers use the `.h` extension. Source files use the `.c` or `.cpp` extension
-- Python filenames are all lowercase with underscores
-
-- _(TODO: abbreviations usage)_
-
-# Preprocessor directives
-
-- _(TODO: add guidelines with examples and apply them to the codebase)_
-
-    ```cpp
-    #ifdef FOO
-    #endif // FOO
-    ```
-
-# Code maintenance
-
-- Existing code should have designated collaborators and/or maintainers specified in the [CODEOWNERS](CODEOWNERS) file responsible for:
-  - Reviewing and merging related PRs
-  - Fixing related bugs
-  - Providing developer guidance/support
-
-- When adding or modifying a large piece of code:
-  - If you are a collaborator, make sure to add yourself to [CODEOWNERS](CODEOWNERS) to indicate your availability for reviewing related PRs
-  - If you are a contributor, find an existing collaborator who is willing to review and maintain your code long-term
-  - Provide the necessary CI workflow (and hardware) to test your changes (see [ci/README.md](https://github.com/ggml-org/llama.cpp/tree/master/ci))
-
-- New code should follow the guidelines (coding, naming, etc.) outlined in this document. Exceptions are allowed in isolated, backend-specific parts of the code that do not interface directly with the `ggml` interfaces.
-  _(NOTE: for legacy reasons, existing code is not required to follow this guideline)_
-
-- For changes in server, please make sure to refer to the [server development documentation](./tools/server/README-dev.md)
-
-# Documentation
-
-- Documentation is a community effort
-- When you need to look into the source code to figure out how to use an API consider adding a short summary to the header file for future reference
-- When you notice incorrect or outdated documentation, please update it
-
-# Resources
-
-The Github issues, PRs and discussions contain a lot of information that can be useful to get familiar with the codebase. For convenience, some of the more important information is referenced from Github projects:
-
-https://github.com/ggml-org/llama.cpp/projects
+See `docs/COMMIT_CONVENTIONS.md` for DCO sign-off, Contributor License Agreement (CLA) checks, license headers, and copyright lines.

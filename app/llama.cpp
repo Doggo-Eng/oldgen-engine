@@ -1,4 +1,5 @@
 #include "build-info.h"
+#include "server-service.h"
 
 #include "llama.h"
 
@@ -11,10 +12,11 @@
 extern const char * LICENSES[];
 
 // visible
-int llama_server(int argc, char ** argv);
+int llama_serve(int argc, char ** argv);
 int llama_cli(int argc, char ** argv);
 
 // hidden
+int llama_server(int argc, char ** argv);
 int llama_completion(int argc, char ** argv);
 int llama_bench(int argc, char ** argv);
 int llama_batched_bench(int argc, char ** argv);
@@ -24,21 +26,13 @@ int llama_perplexity(int argc, char ** argv);
 int llama_download(int argc, char ** argv);
 int llama_service(int argc, char ** argv);
 
-// Self-update is only supported for binaries built with llama-install.sh
+// Self-update is disabled in this build: it runs no shell and no network
+// command. Update from source instead.
 static int llama_update(int argc, char ** argv) {
     (void) argc;
     (void) argv;
-
-#ifdef LLAMA_INSTALL_BUILD
-#if defined(_WIN32)
-    return system("powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://llama.app/install.ps1 | iex\"");
-#else
-    return system("curl -fsSL https://llama.app/install.sh | sh");
-#endif
-#else
-    printf("Updates are available only when installed from https://llama.app\n");
+    printf("Self-update is disabled. Update from source: git pull, then cmake --build build\n");
     return 1;
-#endif
 }
 
 static const char * progname;
@@ -56,18 +50,15 @@ struct command {
     bool flags = false; // allow --name
 };
 
-#ifdef LLAMA_INSTALL_BUILD
-#define UPDATE_HIDDEN false
-#else
 #define UPDATE_HIDDEN true
-#endif
 
 static const command cmds[] = {
-    {"serve",         "HTTP API server",                                    {"server"},   false,         llama_server       },
+    {"serve",         "HTTP API server",                                    {"server"},   false,         llama_serve        },
     {"cli",           "Command-line interactive interface",                 {"client"},   false,         llama_cli          },
     {"update",        "Update llama to the latest release",                 {},           UPDATE_HIDDEN, llama_update       },
     {"download",      "Download a model",                                   {"get"},      false,         llama_download     },
     {"service",       "Manage the background server",                       {},           false,         llama_service      },
+    {"serve-child",   "HTTP API server instance started by a router",       {},           true,          llama_server       },
     {"completion",    "Text completion",                                    {"complete"}, true,          llama_completion   },
     {"bench",         "Benchmark prompt processing and text generation",    {},           true,          llama_bench        },
     {"batched-bench", "Benchmark batched decoding performance",             {},           true,          llama_batched_bench},

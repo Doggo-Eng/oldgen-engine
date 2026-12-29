@@ -111,6 +111,8 @@ add_library(${TARGET}
     sampling.h
     speculative.cpp
     speculative.h
+    tundra-suffix-drafter.cpp
+    tundra-suffix-drafter.h
     subproc.cpp
     subproc.h
     trie.cpp
@@ -192,4 +194,7 @@ target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
 if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a
     target_link_libraries(${TARGET} PRIVATE -lbsd)
+elseif (CMAKE_SYSTEM_NAME MATCHES "OS400")
+    # IBM i PASE provides flock() in libutil.
+    target_link_libraries(${TARGET} PRIVATE util)
 endif()
