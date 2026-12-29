@@ -60,8 +60,9 @@ jobs:
 
   ddr3-ivybridge-smoke:
     name: ddr3 selftest under qemu (IvyBridge, 0-SIGILL)
-    runs-on: ubuntu-latest
-    needs: cpu-build
+    # Ubuntu 26.04+ compiles glibc for x86-64-v3 (AVX2); pre-AVX2 IvyBridge
+    # emulation requires an x86-64-v1 glibc baseline (Ubuntu 24.04 LTS).
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install toolchain + qemu
