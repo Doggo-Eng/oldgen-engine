@@ -10,6 +10,7 @@
 #include "c1-ddr3.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,16 +22,16 @@ static void chk(int ok, const char * what) {
     if (!ok) { failed++; }
 }
 
-static int gpu_exec_calls = 0;
-static size_t gpu_exec_bytes = 0;
+static _Atomic int gpu_exec_calls = 0;
+static _Atomic size_t gpu_exec_bytes = 0;
 static int fake_gpu_exec(int dev, void * stream, const void * d_slice, size_t bytes,
                          int quant, int rows, int cols, void * d_out) {
     (void) dev; (void) stream; (void) quant; (void) rows; (void) cols; (void) d_out;
     /* Stands in for cudaMemcpyAsync + on-GPU dequant/GEMV (OG-4.2). */
     volatile unsigned char c = ((const unsigned char *) d_slice)[0];
     (void) c;
-    gpu_exec_calls++;
-    gpu_exec_bytes += bytes;
+    atomic_fetch_add_explicit(&gpu_exec_calls, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&gpu_exec_bytes, bytes, memory_order_relaxed);
     return 0;
 }
 

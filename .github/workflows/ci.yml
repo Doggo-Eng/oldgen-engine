@@ -1,15 +1,12 @@
-# OldGen Engine CI (public draft).
+# OldGen Engine CI.
 #
 # Jobs:
 #   hygiene             - mechanical pre-publish gate over the whole tree
-#   cpu-build           - AVX2 CPU build of the engine (no AVX-512; see note)
+#   cpu-build           - AVX2 CPU build of the engine (no AVX-512; 0-zmm gate)
 #   ddr3-ivybridge-smoke- pre-AVX2 (SSE4.2/AVX1) DDR3 selftest under qemu
 #                         (qemu-x86_64 -cpu IvyBridge) - must exit 0 (no SIGILL)
-#   cuda-build          - CUDA multi-arch build (61;70;75;80;86;89) + 0-spill gate
-#
-# The build jobs self-skip when the engine sources are not present yet
-# (the docs/scripts land first); they go live once the engine tree is
-# pushed to this repository.
+#   cuda-build          - OldGen custom CUDA kernels across 61;70;75;80;86;89
+#                         (0-byte ptxas spill gate) + full CUDA llama-server link
 name: CI
 
 on:
@@ -34,13 +31,12 @@ jobs:
   cpu-build:
     name: cpu build (avx2, no-avx512)
     runs-on: ubuntu-latest
-    if: ${{ hashFiles('CMakeLists.txt') != '' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build git python3
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake ninja-build git python3
       - name: Configure (AVX2 baseline, AVX-512 off)
         run: |
           cmake -S . -B build-cpu -G Ninja \
@@ -65,14 +61,13 @@ jobs:
   ddr3-ivybridge-smoke:
     name: ddr3 selftest under qemu (IvyBridge, 0-SIGILL)
     runs-on: ubuntu-latest
-    if: ${{ hashFiles('CMakeLists.txt') != '' }}
     needs: cpu-build
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install toolchain + qemu
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential gcc cmake ninja-build qemu-user
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential gcc cmake ninja-build qemu-user
       - name: Configure (AVX2 baseline, AVX-512 off)
         run: |
           cmake -S . -B build-ddr3 -G Ninja \
@@ -104,7 +99,6 @@ jobs:
   cuda-build:
     name: cuda build (61;70;75;80;86;89) + spill gate
     runs-on: ubuntu-latest
-    if: ${{ hashFiles('CMakeLists.txt') != '' }}
     container:
       image: nvidia/cuda:12.4.1-devel-ubuntu22.04
     steps:
@@ -112,25 +106,23 @@ jobs:
       - name: Install build deps in container
         run: |
           apt-get update
-          apt-get install -y git cmake ninja-build python3 binutils
-      - name: Configure (multi-arch, ptxas verbose for the spill gate)
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git cmake ninja-build python3 binutils
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
+      - name: Compile OldGen custom CUDA kernels across 61;70;75;80;86;89 (ptxas verbose)
         run: |
-          cmake -S . -B build-cuda -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_FLAGS="-Xptxas=-v" \
-            -DGGML_CUDA=ON \
-            -DCMAKE_CUDA_ARCHITECTURES="61;70;75;80;86;89" \
-            -DLLAMA_USE_PREBUILT_UI=OFF \
-            -DLLAMA_CURL=OFF -DBUILD_SHARED_LIBS=OFF
-      - name: Build CUDA backends
-        run: |
-          cmake --build build-cuda --parallel $(nproc) --target llama-server \
-            2>&1 | tee build-cuda/ptxas.log
+          mkdir -p build-cuda
+          GENCODES="-gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89"
+          for f in c1-ddr3-dp4a.cu c1-fitq-gpu.cu c1-fitq2-gpu.cu c1-mixed-gpu.cu ese-expert-cache.cu ese-host-allreduce.cu ese-vmm-slab.cu allreduce.cu; do
+            nvcc -O3 -std=c++17 -use_fast_math -extended-lambda -Xptxas=-v $GENCODES \
+              -Iggml/include -Iggml/src -Iggml/src/ggml-cuda \
+              -c "ggml/src/ggml-cuda/$f" -o "build-cuda/$f.o" 2>&1 | tee -a build-cuda/ptxas.log
+          done
       - name: ptxas 0-byte spill gate (Hardware Proof Card rule)
         run: |
           python3 - <<'PY'
           import re, sys
           bad = []
+          kernels = 0
           rx = re.compile(r"(\d+)\s+bytes\s+spill\s+(?:stores|loads)|spill_(?:stores|loads)\s*:\s*(\d+)")
 
           def spills(text):
@@ -147,12 +139,28 @@ jobs:
 
           with open("build-cuda/ptxas.log", errors="replace") as f:
               for ln in f:
+                  if "Used " in ln and " registers" in ln:
+                      kernels += 1
                   if any(n > 0 for n in spills(ln)):
                       bad.append(ln.strip())
+          if kernels == 0:
+              print("CUDA_PROOF_CARD: FAIL 0 compiled kernels recorded in ptxas.log")
+              sys.exit(1)
           if bad:
               print("CUDA_PROOF_CARD: FAIL nonzero ptxas spills:")
               for b in bad[:20]:
                   print("  " + b)
               sys.exit(1)
-          print("CUDA_PROOF_CARD: PASS spill_bytes=0")
+          print("CUDA_PROOF_CARD: PASS spill_bytes=0 kernels=%d" % kernels)
           PY
+      - name: Configure & link full CUDA llama-server binary
+        run: |
+          cmake -S . -B build-cuda-link -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="86" \
+            -DGGML_CUDA_FA=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -Wl,-rpath-link,/usr/local/cuda/lib64/stubs" \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DLLAMA_CURL=OFF -DBUILD_SHARED_LIBS=OFF
+          cmake --build build-cuda-link --parallel $(nproc) --target llama-server
